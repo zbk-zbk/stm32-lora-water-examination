@@ -1,0 +1,375 @@
+/* USER CODE BEGIN Header */
+/**
+  ******************************************************************************
+  * @file    stm32g4xx_it.c
+  * @brief   Interrupt Service Routines.
+  ******************************************************************************
+  * @attention
+  *
+  * Copyright (c) 2026 STMicroelectronics.
+  * All rights reserved.
+  *
+  * This software is licensed under terms that can be found in the LICENSE file
+  * in the root directory of this software component.
+  * If no LICENSE file comes with this software, it is provided AS-IS.
+  *
+  ******************************************************************************
+  */
+/* USER CODE END Header */
+
+/* Includes ------------------------------------------------------------------*/
+#include "main.h"
+#include "stm32g4xx_it.h"
+/* Private includes ----------------------------------------------------------*/
+/* USER CODE BEGIN Includes */
+#include "FreeRTOS.h"
+#include "semphr.h"
+#include <stdio.h>
+#include <string.h> /* memcpy */
+#include "lora.h"   /* 鐢ㄤ簬璁块棶 SensorThresholds 鍜?sensorThresholds */
+extern UART_HandleTypeDef huart1;
+extern UART_HandleTypeDef huart2;
+extern DMA_HandleTypeDef hdma_usart1_rx;
+extern SemaphoreHandle_t xUart1TxDoneSem;
+extern SemaphoreHandle_t xLoraRxSem; /* 寮曠敤鏂板垱寤虹殑鎺ユ敹淇″彿閲?*/
+extern SemaphoreHandle_t xBinarySemaphore1; /* 鐢ㄤ簬瑙﹀彂鍙戦€佷换鍔?*/
+volatile uint32_t g_uart1_tx_isr_count = 0; /* debug counter */
+extern uint8_t uart1_rx_buf[256];
+/* UART 閿欒缁熻 */
+volatile uint32_t g_uart1_error_count = 0;
+volatile uint32_t g_uart1_last_error = 0;
+volatile uint32_t g_lora_rx_event_count = 0;
+volatile uint32_t g_lora_rx_last_event_type = 0;
+volatile uint32_t g_lora_rx_drop_count = 0;
+volatile uint16_t g_lora_rx_last_size = 0;
+volatile uint16_t g_lora_rx_copy_size = 0;
+volatile uint32_t g_lora_rx_pending = 0;
+volatile uint8_t g_lora_rx_shadow[256];
+
+typedef struct
+{
+  uint32_t marker;
+  uint32_t fault_type;
+  uint32_t exc_return;
+  uint32_t stacked_sp;
+  uint32_t msp;
+  uint32_t psp;
+  uint32_t r0;
+  uint32_t r1;
+  uint32_t r2;
+  uint32_t r3;
+  uint32_t r12;
+  uint32_t lr;
+  uint32_t pc;
+  uint32_t xpsr;
+  uint32_t cfsr;
+  uint32_t hfsr;
+  uint32_t dfsr;
+  uint32_t afsr;
+  uint32_t mmfar;
+  uint32_t bfar;
+  uint32_t shcsr;
+  uint32_t icsr;
+  uint32_t current_tcb;
+  uint32_t current_top_of_stack;
+} FaultSnapshot_t;
+
+volatile FaultSnapshot_t g_fault_snapshot;
+volatile uint32_t g_fault_count = 0;
+
+extern void * volatile pxCurrentTCB;
+/* USER CODE END Includes */
+
+/* Private typedef -----------------------------------------------------------*/
+/* USER CODE BEGIN TD */
+
+/* USER CODE END TD */
+
+/* Private define ------------------------------------------------------------*/
+/* USER CODE BEGIN PD */
+
+/* USER CODE END PD */
+
+/* Private macro -------------------------------------------------------------*/
+/* USER CODE BEGIN PM */
+
+/* USER CODE END PM */
+
+/* Private variables ---------------------------------------------------------*/
+/* USER CODE BEGIN PV */
+
+/* USER CODE END PV */
+
+/* Private function prototypes -----------------------------------------------*/
+/* USER CODE BEGIN PFP */
+void FaultCaptureC(uint32_t *stacked_sp, uint32_t exc_return, uint32_t fault_type);
+static HAL_StatusTypeDef LoraUart1RestartDma(void);
+
+/* USER CODE END PFP */
+
+/* Private user code ---------------------------------------------------------*/
+/* USER CODE BEGIN 0 */
+static HAL_StatusTypeDef LoraUart1RestartDma(void)
+{
+  HAL_StatusTypeDef status;
+
+  status = HAL_UARTEx_ReceiveToIdle_DMA(&huart1, uart1_rx_buf, sizeof(uart1_rx_buf));
+  if ((status == HAL_OK) && (huart1.hdmarx != NULL))
+  {
+    __HAL_DMA_DISABLE_IT(huart1.hdmarx, DMA_IT_HT);
+  }
+
+  return status;
+}
+
+void FaultCaptureC(uint32_t *stacked_sp, uint32_t exc_return, uint32_t fault_type)
+{
+  g_fault_count++;
+
+  g_fault_snapshot.marker = 0xFA17FA17UL;
+  g_fault_snapshot.fault_type = fault_type;
+  g_fault_snapshot.exc_return = exc_return;
+  g_fault_snapshot.stacked_sp = (uint32_t)stacked_sp;
+  g_fault_snapshot.msp = __get_MSP();
+  g_fault_snapshot.psp = __get_PSP();
+
+  if (stacked_sp != NULL)
+  {
+    g_fault_snapshot.r0   = stacked_sp[0];
+    g_fault_snapshot.r1   = stacked_sp[1];
+    g_fault_snapshot.r2   = stacked_sp[2];
+    g_fault_snapshot.r3   = stacked_sp[3];
+    g_fault_snapshot.r12  = stacked_sp[4];
+    g_fault_snapshot.lr   = stacked_sp[5];
+    g_fault_snapshot.pc   = stacked_sp[6];
+    g_fault_snapshot.xpsr = stacked_sp[7];
+  }
+
+  g_fault_snapshot.cfsr  = SCB->CFSR;
+  g_fault_snapshot.hfsr  = SCB->HFSR;
+  g_fault_snapshot.dfsr  = SCB->DFSR;
+  g_fault_snapshot.afsr  = SCB->AFSR;
+  g_fault_snapshot.mmfar = SCB->MMFAR;
+  g_fault_snapshot.bfar  = SCB->BFAR;
+  g_fault_snapshot.shcsr = SCB->SHCSR;
+  g_fault_snapshot.icsr  = SCB->ICSR;
+  g_fault_snapshot.current_tcb = (uint32_t)pxCurrentTCB;
+
+  if ((((uint32_t)pxCurrentTCB & 0x3UL) == 0UL) && (pxCurrentTCB != NULL))
+  {
+    g_fault_snapshot.current_top_of_stack = *((uint32_t *)pxCurrentTCB);
+  }
+  else
+  {
+    g_fault_snapshot.current_top_of_stack = 0UL;
+  }
+
+  __disable_irq();
+  if ((CoreDebug->DHCSR & CoreDebug_DHCSR_C_DEBUGEN_Msk) != 0U)
+  {
+    __BKPT(0);
+  }
+
+  while (1)
+  {
+  }
+}
+
+
+ 
+
+/* USER CODE END 0 */
+
+/* External variables --------------------------------------------------------*/
+/* TIM1 no longer used as HAL timebase under Scheme A */
+
+/* USER CODE BEGIN EV */
+
+/* USER CODE END EV */
+
+/******************************************************************************/
+/*           Cortex-M4 Processor Interruption and Exception Handlers          */
+/******************************************************************************/
+/**
+  * @brief This function handles Non maskable interrupt.
+  */
+void NMI_Handler(void)
+{
+  /* USER CODE BEGIN NonMaskableInt_IRQn 0 */
+
+  /* USER CODE END NonMaskableInt_IRQn 0 */
+  /* USER CODE BEGIN NonMaskableInt_IRQn 1 */
+   while (1)
+  {
+  }
+  /* USER CODE END NonMaskableInt_IRQn 1 */
+}
+
+/**
+  * @brief This function handles Hard fault interrupt.
+  */
+__asm void HardFault_Handler(void)
+{
+  IMPORT FaultCaptureC
+  TST LR, #4
+  ITE EQ
+  MRSEQ R0, MSP
+  MRSNE R0, PSP
+  MOV R1, LR
+  MOVS R2, #1
+  B FaultCaptureC
+}
+
+/**
+  * @brief This function handles Memory management fault.
+  */
+__asm void MemManage_Handler(void)
+{
+  IMPORT FaultCaptureC
+  TST LR, #4
+  ITE EQ
+  MRSEQ R0, MSP
+  MRSNE R0, PSP
+  MOV R1, LR
+  MOVS R2, #2
+  B FaultCaptureC
+}
+
+/**
+  * @brief This function handles Prefetch fault, memory access fault.
+  */
+__asm void BusFault_Handler(void)
+{
+  IMPORT FaultCaptureC
+  TST LR, #4
+  ITE EQ
+  MRSEQ R0, MSP
+  MRSNE R0, PSP
+  MOV R1, LR
+  MOVS R2, #3
+  B FaultCaptureC
+}
+
+/**
+  * @brief This function handles Undefined instruction or illegal state.
+  */
+__asm void UsageFault_Handler(void)
+{
+  IMPORT FaultCaptureC
+  TST LR, #4
+  ITE EQ
+  MRSEQ R0, MSP
+  MRSNE R0, PSP
+  MOV R1, LR
+  MOVS R2, #4
+  B FaultCaptureC
+}
+
+/**
+  * @brief This function handles Debug monitor.
+  */
+void DebugMon_Handler(void)
+{
+  /* USER CODE BEGIN DebugMonitor_IRQn 0 */
+
+  /* USER CODE END DebugMonitor_IRQn 0 */
+  /* USER CODE BEGIN DebugMonitor_IRQn 1 */
+
+  /* USER CODE END DebugMonitor_IRQn 1 */
+}
+
+/******************************************************************************/
+/* STM32G4xx Peripheral Interrupt Handlers                                    */
+/* Add here the Interrupt Handlers for the used peripherals.                  */
+/* For the available peripheral interrupt handler names,                      */
+/* please refer to the startup file (startup_stm32g4xx.s).                    */
+/******************************************************************************/
+
+/**
+  * @brief This function handles TIM1 update interrupt and TIM16 global interrupt.
+  */
+void TIM1_UP_TIM16_IRQHandler(void)
+{
+  /* USER CODE BEGIN TIM1_UP_TIM16_IRQn 0 */
+
+  /* USER CODE END TIM1_UP_TIM16_IRQn 0 */
+  /* Scheme A: HAL timebase uses SysTick; keep handler empty */
+  /* USER CODE BEGIN TIM1_UP_TIM16_IRQn 1 */
+
+  /* USER CODE END TIM1_UP_TIM16_IRQn 1 */
+}
+
+/**
+  * @brief This function handles DMA1 channel2 global interrupt.
+  */
+void DMA1_Channel2_IRQHandler(void)
+{
+  HAL_DMA_IRQHandler(&hdma_usart1_rx);
+}
+
+/**
+  * @brief This function handles USART1 global interrupt.
+  */
+void USART1_IRQHandler(void)
+{
+  HAL_UART_IRQHandler(&huart1);
+}
+
+/* IDLE/Receive event callback for ReceiveToIdle_IT */
+void HAL_UARTEx_RxEventCallback(UART_HandleTypeDef *huart, uint16_t Size)
+{
+  if (huart == &huart1) {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    uint16_t copy_size = Size;
+
+    g_lora_rx_event_count++;
+    g_lora_rx_last_event_type = (uint32_t)HAL_UARTEx_GetRxEventType(huart);
+    g_lora_rx_last_size = Size;
+
+    if (copy_size > sizeof(g_lora_rx_shadow)) {
+      copy_size = sizeof(g_lora_rx_shadow);
+    }
+
+    if ((copy_size > 0U) && (g_lora_rx_pending == 0U)) {
+      memcpy((void *)g_lora_rx_shadow, uart1_rx_buf, copy_size);
+      g_lora_rx_copy_size = copy_size;
+      g_lora_rx_pending = 1U;
+      xSemaphoreGiveFromISR(xLoraRxSem, &xHigherPriorityTaskWoken);
+    } else if (copy_size > 0U) {
+      g_lora_rx_drop_count++;
+    }
+
+    (void)LoraUart1RestartDma();
+    portYIELD_FROM_ISR(xHigherPriorityTaskWoken);
+  }
+}
+
+void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart == &huart1) {
+    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+    g_uart1_tx_isr_count++;
+    xSemaphoreGiveFromISR(xUart1TxDoneSem, &xHigherPriorityTaskWoken);
+    /* 涓轰繚瀹堣捣瑙侊紝閬垮厤鍦ㄦ绔嬪嵆瑙﹀彂 PendSV 杩涜鍒囨崲锛?
+       鐢变笅涓€娆?tick 鎴栭€€鍑?ISR 鍚庤皟搴?*/
+    (void)xHigherPriorityTaskWoken;
+  }
+}
+
+void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+{
+  if (huart == &huart1) {
+    g_uart1_error_count++;
+    g_uart1_last_error = huart->ErrorCode;
+    (void)LoraUart1RestartDma();
+    /* 涓嶅湪 ISR 涓墦鍗帮紝閬垮厤闃诲锛涢敊璇敱浠诲姟璇诲彇鎵撳嵃 */
+  }
+}
+
+/* USER CODE BEGIN 1 */
+
+/* USER CODE END 1 */
+
+
+
+
