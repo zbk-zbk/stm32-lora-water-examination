@@ -16,15 +16,17 @@
 
 ![系统总体架构](docs/系统总体架构.png)
 
+![系统简单架构](docs/系统简单架构.png)
+
+![网关板硬件架构](docs/网关板硬件架构.png)
+
+![节点板硬件架构](docs/节点板硬件架构.png)
+
 节点负责传感器采样、数据显示和本地报警；网关负责 LoRa 轮询、数据解析、MQTT 上报和云端命令转发。当前网关程序默认配置 3 个子设备，设备名为 `D001`、`D002`、`D003`。
 
 项目补充图如下：
 
-<img width="865" height="645" alt="system-architecture" src="https://github.com/user-attachments/assets/5333c18a-2134-4cdf-b5ce-f892feb6fd96" />
 
-<img width="865" height="568" alt="gateway-node-flow" src="https://github.com/user-attachments/assets/72d98a62-acd0-4ce6-8788-9992a6043505" />
-
-<img width="865" height="1026" alt="application-display" src="https://github.com/user-attachments/assets/5237718f-44b9-4830-ae6d-e8d50a998c53" />
 
 ## 目录结构
 
